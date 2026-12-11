@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Human Emotion Recognition Using CNN</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div>
+        <h1>Human Emotion Recognition Using CNN</h1>
+        <p class="subtitle">OpenCV Face Detection · TensorFlow/Keras FER-2013 Classifier · Flask Dashboard</p>
+      </div>
+      <div id="modelStatus" class="status-text">Checking model status...</div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="globalAlert" class="alert-banner hidden" role="alert"></div>
+
+    <section class="grid-two">
+      <!-- Module 1: Image Upload -->
+      <article class="card">
+        <h2>1. Upload Facial Image</h2>
+        <p class="card-desc">Select a JPG, PNG, or WEBP photo (max 5 MB) to detect faces and classify visible expressions.</p>
+
+        <form id="uploadForm" class="upload-box" novalidate>
+          <input type="file" id="imageInput" accept=".jpg,.jpeg,.png,.webp,image/*" required />
+          <button type="submit" id="analyzeBtn" class="btn-primary">Analyze Image</button>
+        </form>
+
+        <div id="imagePreviewWrapper" class="preview-box hidden">
+          <img id="annotatedPreview" src="" alt="Detected face with predicted facial expression" />
+        </div>
+
+        <div id="predictionResult" class="result-box hidden">
+          <div class="result-header">
+            <span class="label-muted">Predicted Facial Expression:</span>
+            <strong id="topEmotion">--</strong>
+            <span id="topConfidence" class="confidence-text">--%</span>
+          </div>
+          <div id="probabilityBars" class="bars-container"></div>
+          <p class="ethics-note">
+            Note: Predictions describe visible facial expression patterns only and cannot reliably determine a person's actual internal feelings.
+          </p>
+        </div>
+      </article>
+
+      <!-- Module 2: Browser Webcam Stream -->
+      <article class="card">
+        <h2>2. Real-Time Webcam Recognition</h2>
+        <p class="card-desc">Uses your browser camera and sends frames to Flask so live detection works both locally and on deployed URLs.</p>
+
+        <div class="webcam-controls">
+          <button id="startWebcamBtn" class="btn-primary" type="button">Start Webcam</button>
+          <button id="captureBtn" class="btn-secondary hidden" type="button">Analyze Snapshot</button>
+          <button id="stopWebcamBtn" class="btn-secondary hidden" type="button">Stop Webcam</button>
+        </div>
+
+        <div class="webcam-stage">
+          <video id="webcamVideo" autoplay playsinline muted class="hidden"></video>
+          <canvas id="webcamOverlay" class="webcam-overlay hidden"></canvas>
+          <p id="webcamPlaceholder">Click "Start Webcam" to stream live video and detect facial expressions.</p>
+        </div>
+
+        <div id="webcamResultText" class="webcam-readout hidden"></div>
+      </article>
+    </section>
+
+    <!-- Module 3: Emotion Analysis Dashboard -->
+    <section class="card dashboard-section">
+      <div class="dashboard-header">
+        <div>
+          <h2>3. Emotion Analysis Dashboard</h2>
+          <p class="subtitle">Live counts recorded from genuine model predictions in this session</p>
+        </div>
+        <div class="dashboard-actions">
+          <span class="total-counter">Total Predictions: <strong id="totalPredictions">0</strong></span>
+          <button id="resetStatsBtn" class="btn-secondary" type="button">Reset Stats</button>
+        </div>
+      </div>
+
+      <div class="chart-wrapper">
+        <canvas id="emotionChart" height="110"></canvas>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>Human Emotion Recognition Using CNN · FER-2013 Academic Project</p>
+  </footer>
+
+  <script src="{{ url_for('static', filename='js/script.js') }}"></script>
+</body>
+</html>
