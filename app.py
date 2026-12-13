@@ -1,7 +1,16 @@
 
+import os
+
+# Limit TensorFlow and numerical-library resource usage.
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+os.environ["TF_NUM_INTRAOP_THREADS"] = "1"
+os.environ["TF_NUM_INTEROP_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
+
 import base64
 import json
-import os
 import threading
 import uuid
 import logging
@@ -9,9 +18,19 @@ from datetime import datetime
 
 import cv2
 import numpy as np
+import tensorflow as tf
 from flask import Flask, jsonify, render_template, request
 from tensorflow.keras.models import load_model
 from werkzeug.exceptions import RequestEntityTooLarge
+
+# Configure TensorFlow before loading the model.
+try:
+    tf.config.threading.set_intra_op_parallelism_threads(1)
+    tf.config.threading.set_inter_op_parallelism_threads(1)
+except RuntimeError:
+    pass
+
+cv2.setNumThreads(1)
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -39,16 +58,8 @@ FACE_CASCADE = cv2.CascadeClassifier(
 model = None
 model_load_error = None
 
-if os.path.isfile(MODEL_PATH):
-    try:
-        model = load_model(MODEL_PATH)
-        app.logger.info("CNN model loaded successfully.")
-    except Exception as exc:
-        model_load_error = str(exc)
-        app.logger.exception("CNN model loading failed.")
-else:
-    model_load_error = f"Model file not found: {MODEL_PATH}"
-
+# Prevent simultaneous model predictions.
+prediction_lock = threading.Lock()
 stats_lock = threading.Lock()
 
 dashboard_stats = {
@@ -56,6 +67,16 @@ dashboard_stats = {
     "counts": {label: 0 for label in EMOTION_LABELS},
     "recent_logs": []
 }
+
+if os.path.isfile(MODEL_PATH):
+    try:
+        model = load_model(MODEL_PATH, compile=False)
+        app.logger.info("CNN model loaded successfully.")
+    except Exception as exc:
+        model_load_error = str(exc)
+        app.logger.exception("CNN model loading failed.")
+else:
+    model_load_error = f"Model file not found: {MODEL_PATH}"
 
 
 def is_allowed_file(filename):
@@ -85,6 +106,20 @@ def record_prediction(source, emotion, confidence):
         )
 
 
+def resize_image(image, max_width=640):
+    height, width = image.shape[:2]
+
+    if width > max_width:
+        new_height = int(height * max_width / width)
+        image = cv2.resize(
+            image,
+            (max_width, new_height),
+            interpolation=cv2.INTER_AREA
+        )
+
+    return image
+
+
 def predict_face_roi(gray_frame, x, y, w, h):
     roi = gray_frame[y:y + h, x:x + w]
 
@@ -94,11 +129,11 @@ def predict_face_roi(gray_frame, x, y, w, h):
 
     roi_normalized = roi_resized.astype("float32") / 255.0
 
-    roi_input = np.expand_dims(
-        roi_normalized, axis=(0, -1)
-    )
+    roi_input = np.expand_dims(roi_normalized, axis=(0, -1))
 
-    probs = model.predict(roi_input, verbose=0)[0]
+    # Direct model call avoids the extra predict() overhead.
+    with prediction_lock:
+        probs = model(roi_input, training=False).numpy()[0]
 
     if len(probs) != len(EMOTION_LABELS):
         raise ValueError(
@@ -118,6 +153,8 @@ def predict_face_roi(gray_frame, x, y, w, h):
 
 
 def annotate_and_classify_image(image_bgr, source_name):
+    image_bgr = resize_image(image_bgr, max_width=640)
+
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
 
     faces = FACE_CASCADE.detectMultiScale(
@@ -252,9 +289,7 @@ def predict_image():
 def predict_webcam_frame():
     try:
         if model is None:
-            return jsonify({
-                "error": str(model_load_error)
-            }), 503
+            return jsonify({"error": str(model_load_error)}), 503
 
         payload = request.get_json(silent=True)
 
@@ -276,9 +311,7 @@ def predict_webcam_frame():
         )
 
         raw_bytes = base64.b64decode(encoded, validate=True)
-
         np_arr = np.frombuffer(raw_bytes, np.uint8)
-
         frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
 
         if frame is None:
@@ -294,16 +327,16 @@ def predict_webcam_frame():
             return jsonify({
                 "face_detected": False,
                 "faces": [],
-                "frame_width": int(frame.shape[1]),
-                "frame_height": int(frame.shape[0])
+                "frame_width": int(annotated.shape[1] if annotated is not None else resize_image(frame).shape[1]),
+                "frame_height": int(annotated.shape[0] if annotated is not None else resize_image(frame).shape[0])
             })
 
         return jsonify({
             "face_detected": True,
             "primary_result": results[0],
             "faces": results,
-            "frame_width": int(frame.shape[1]),
-            "frame_height": int(frame.shape[0])
+            "frame_width": int(annotated.shape[1]),
+            "frame_height": int(annotated.shape[0])
         })
 
     except Exception as exc:
