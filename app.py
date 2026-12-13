@@ -1,8 +1,10 @@
+
 import base64
 import json
 import os
 import threading
 import uuid
+import logging
 from datetime import datetime
 
 import cv2
@@ -12,10 +14,10 @@ from tensorflow.keras.models import load_model
 from werkzeug.exceptions import RequestEntityTooLarge
 
 app = Flask(__name__)
+logging.basicConfig(level=logging.INFO)
 
-# Security & upload validation settings
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp"}
-app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # 5 MB limit
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
 
 UPLOAD_FOLDER = os.path.join("static", "uploads")
 DATA_FOLDER = os.path.join("static", "data")
@@ -25,73 +27,84 @@ HISTORY_PATH = os.path.join(DATA_FOLDER, "training_history.json")
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(DATA_FOLDER, exist_ok=True)
 
-# Alphabetical order matches Keras flow_from_directory on FER-2013
 EMOTION_LABELS = [
-    "Angry",
-    "Disgust",
-    "Fear",
-    "Happy",
-    "Neutral",
-    "Sad",
-    "Surprise",
+    "Angry", "Disgust", "Fear", "Happy",
+    "Neutral", "Sad", "Surprise"
 ]
 
-# Load OpenCV Haar Cascade frontal face detector
 FACE_CASCADE = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
 )
 
-# Load trained CNN model strictly if present; never fabricate predictions if missing
 model = None
 model_load_error = None
+
 if os.path.isfile(MODEL_PATH):
     try:
         model = load_model(MODEL_PATH)
+        app.logger.info("CNN model loaded successfully.")
     except Exception as exc:
-        model_load_error = f"Failed to load model weights: {exc}"
+        model_load_error = str(exc)
+        app.logger.exception("CNN model loading failed.")
 else:
-    model_load_error = (
-        "Trained CNN weights not found at 'model/emotion_cnn_model.h5'. "
-        "Please run 'python train_model.py' first."
-    )
+    model_load_error = f"Model file not found: {MODEL_PATH}"
 
-# Thread-safe dashboard session counters
 stats_lock = threading.Lock()
+
 dashboard_stats = {
     "total_predictions": 0,
     "counts": {label: 0 for label in EMOTION_LABELS},
-    "recent_logs": [],
+    "recent_logs": []
 }
 
 
 def is_allowed_file(filename):
-    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+    return (
+        "." in filename
+        and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+    )
 
 
 def record_prediction(source, emotion, confidence):
     with stats_lock:
         dashboard_stats["total_predictions"] += 1
         dashboard_stats["counts"][emotion] += 1
+
         dashboard_stats["recent_logs"].insert(
             0,
             {
                 "time": datetime.now().strftime("%H:%M:%S"),
                 "source": source,
                 "emotion": emotion,
-                "confidence": round(float(confidence), 1),
-            },
+                "confidence": round(float(confidence), 1)
+            }
         )
-        dashboard_stats["recent_logs"] = dashboard_stats["recent_logs"][:20]
+
+        dashboard_stats["recent_logs"] = (
+            dashboard_stats["recent_logs"][:20]
+        )
 
 
 def predict_face_roi(gray_frame, x, y, w, h):
-    """Preprocess face ROI to (1, 48, 48, 1) and run genuine CNN inference."""
-    roi = gray_frame[y : y + h, x : x + w]
-    roi_resized = cv2.resize(roi, (48, 48), interpolation=cv2.INTER_AREA)
+    roi = gray_frame[y:y + h, x:x + w]
+
+    roi_resized = cv2.resize(
+        roi, (48, 48), interpolation=cv2.INTER_AREA
+    )
+
     roi_normalized = roi_resized.astype("float32") / 255.0
-    roi_input = np.expand_dims(roi_normalized, axis=(0, -1))
+
+    roi_input = np.expand_dims(
+        roi_normalized, axis=(0, -1)
+    )
 
     probs = model.predict(roi_input, verbose=0)[0]
+
+    if len(probs) != len(EMOTION_LABELS):
+        raise ValueError(
+            f"Expected 7 model outputs, received {len(probs)}."
+        )
+
     top_idx = int(np.argmax(probs))
     top_emotion = EMOTION_LABELS[top_idx]
     confidence = float(probs[top_idx] * 100.0)
@@ -100,25 +113,40 @@ def predict_face_roi(gray_frame, x, y, w, h):
         EMOTION_LABELS[i]: round(float(probs[i] * 100.0), 1)
         for i in range(len(EMOTION_LABELS))
     }
+
     return top_emotion, confidence, all_scores
 
 
 def annotate_and_classify_image(image_bgr, source_name):
-    """Detect faces, run CNN inference on each face, and draw bounding boxes."""
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+
     faces = FACE_CASCADE.detectMultiScale(
-        gray, scaleFactor=1.2, minNeighbors=5, minSize=(40, 40)
+        gray,
+        scaleFactor=1.2,
+        minNeighbors=5,
+        minSize=(40, 40)
     )
 
     if len(faces) == 0:
         return None, []
 
     results = []
+
     for (x, y, w, h) in faces:
-        emotion, confidence, scores = predict_face_roi(gray, x, y, w, h)
+        emotion, confidence, scores = predict_face_roi(
+            gray, x, y, w, h
+        )
+
         record_prediction(source_name, emotion, confidence)
 
-        cv2.rectangle(image_bgr, (x, y), (x + w, y + h), (16, 185, 129), 2)
+        cv2.rectangle(
+            image_bgr,
+            (x, y),
+            (x + w, y + h),
+            (16, 185, 129),
+            2
+        )
+
         cv2.putText(
             image_bgr,
             f"{emotion} ({confidence:.1f}%)",
@@ -126,24 +154,33 @@ def annotate_and_classify_image(image_bgr, source_name):
             cv2.FONT_HERSHEY_SIMPLEX,
             0.7,
             (16, 185, 129),
-            2,
+            2
         )
 
-        results.append(
-            {
-                "box": [int(x), int(y), int(w), int(h)],
-                "emotion": emotion,
-                "confidence": round(confidence, 1),
-                "scores": scores,
-            }
-        )
+        results.append({
+            "box": [int(x), int(y), int(w), int(h)],
+            "emotion": emotion,
+            "confidence": round(confidence, 1),
+            "scores": scores
+        })
 
     return image_bgr, results
 
 
 @app.errorhandler(RequestEntityTooLarge)
-def handle_large_file(_error):
-    return jsonify({"error": "Image exceeds the 5 MB upload limit."}), 413
+def handle_large_file(error):
+    return jsonify({
+        "error": "Image exceeds the 5 MB upload limit."
+    }), 413
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(error):
+    app.logger.exception("Unexpected server error: %s", error)
+
+    return jsonify({
+        "error": "Internal server error. Check Render logs for details."
+    }), 500
 
 
 @app.route("/")
@@ -153,132 +190,159 @@ def index():
 
 @app.route("/api/health")
 def health_check():
-    return jsonify(
-        {
-            "status": "ready" if model is not None else "model_missing",
-            "model_loaded": model is not None,
-            "message": "CNN model is loaded and ready."
-            if model is not None
-            else model_load_error,
-        }
-    )
+    return jsonify({
+        "status": "ready" if model is not None else "model_missing",
+        "model_loaded": model is not None,
+        "message": "CNN model is loaded and ready."
+        if model is not None else str(model_load_error)
+    })
 
 
 @app.route("/predict", methods=["POST"])
 def predict_image():
     if model is None:
-        return jsonify({"error": model_load_error}), 503
+        return jsonify({"error": str(model_load_error)}), 503
 
     if "file" not in request.files:
-        return jsonify({"error": "No file field found in request."}), 400
+        return jsonify({"error": "No image file received."}), 400
 
     file = request.files["file"]
+
     if not file or file.filename == "":
-        return jsonify({"error": "Please select an image file before submitting."}), 400
+        return jsonify({"error": "Please select an image."}), 400
 
     if not is_allowed_file(file.filename):
-        return (
-            jsonify(
-                {"error": "Unsupported file type. Upload PNG, JPG, JPEG, or WEBP."}
-            ),
-            400,
-        )
+        return jsonify({"error": "Unsupported image format."}), 400
 
     file_bytes = np.frombuffer(file.read(), np.uint8)
+
     if file_bytes.size == 0:
-        return jsonify({"error": "Uploaded file is empty."}), 400
+        return jsonify({"error": "Uploaded image is empty."}), 400
 
     image = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+
     if image is None:
-        return jsonify({"error": "Could not decode image. File may be corrupted."}), 400
+        return jsonify({"error": "Could not decode uploaded image."}), 400
 
-    annotated, results = annotate_and_classify_image(image, "Image Upload")
-    if annotated is None:
-        return jsonify(
-            {
-                "face_detected": False,
-                "message": "No clear human face detected. Try a brighter, front-facing photo.",
-            }
-        )
-
-    out_filename = f"pred_{uuid.uuid4().hex[:12]}.jpg"
-    out_path = os.path.join(UPLOAD_FOLDER, out_filename)
-    cv2.imwrite(out_path, annotated)
-
-    return jsonify(
-        {
-            "face_detected": True,
-            "annotated_image_url": f"/static/uploads/{out_filename}",
-            "primary_result": results[0],
-            "all_faces": results,
-        }
+    annotated, results = annotate_and_classify_image(
+        image, "Image Upload"
     )
+
+    if annotated is None:
+        return jsonify({
+            "face_detected": False,
+            "message": "No clear face detected."
+        })
+
+    filename = f"pred_{uuid.uuid4().hex[:12]}.jpg"
+    output_path = os.path.join(UPLOAD_FOLDER, filename)
+
+    if not cv2.imwrite(output_path, annotated):
+        return jsonify({"error": "Could not save annotated image."}), 500
+
+    return jsonify({
+        "face_detected": True,
+        "annotated_image_url": f"/static/uploads/{filename}",
+        "primary_result": results[0],
+        "all_faces": results
+    })
 
 
 @app.route("/predict_frame", methods=["POST"])
 def predict_webcam_frame():
-    """Analyze a base64 JPEG frame captured from the user's browser webcam."""
-    if model is None:
-        return jsonify({"error": model_load_error}), 503
-
-    payload = request.get_json(silent=True) or {}
-    frame_data = payload.get("image")
-    if not frame_data or not isinstance(frame_data, str):
-        return jsonify({"error": "Missing webcam image frame."}), 400
-
     try:
-        encoded = frame_data.split(",", 1)[1] if "," in frame_data else frame_data
-        raw_bytes = base64.b64decode(encoded)
+        if model is None:
+            return jsonify({
+                "error": str(model_load_error)
+            }), 503
+
+        payload = request.get_json(silent=True)
+
+        if not isinstance(payload, dict):
+            return jsonify({
+                "error": "Invalid JSON request received."
+            }), 400
+
+        frame_data = payload.get("image")
+
+        if not frame_data or not isinstance(frame_data, str):
+            return jsonify({
+                "error": "Missing webcam image frame."
+            }), 400
+
+        encoded = (
+            frame_data.split(",", 1)[1]
+            if "," in frame_data else frame_data
+        )
+
+        raw_bytes = base64.b64decode(encoded, validate=True)
+
         np_arr = np.frombuffer(raw_bytes, np.uint8)
+
         frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-    except Exception:
-        return jsonify({"error": "Invalid base64 webcam frame."}), 400
 
-    if frame is None:
-        return jsonify({"error": "Failed to decode webcam frame."}), 400
+        if frame is None:
+            return jsonify({
+                "error": "Failed to decode webcam frame."
+            }), 400
 
-    _annotated, results = annotate_and_classify_image(frame, "Webcam")
-    if not results:
-        return jsonify({"face_detected": False, "faces": []})
+        annotated, results = annotate_and_classify_image(
+            frame, "Webcam"
+        )
 
-    return jsonify(
-        {
+        if not results:
+            return jsonify({
+                "face_detected": False,
+                "faces": [],
+                "frame_width": int(frame.shape[1]),
+                "frame_height": int(frame.shape[0])
+            })
+
+        return jsonify({
             "face_detected": True,
             "primary_result": results[0],
             "faces": results,
             "frame_width": int(frame.shape[1]),
-            "frame_height": int(frame.shape[0]),
-        }
-    )
+            "frame_height": int(frame.shape[0])
+        })
+
+    except Exception as exc:
+        app.logger.exception("Webcam prediction failed.")
+
+        return jsonify({
+            "error": f"Webcam prediction failed: {str(exc)}"
+        }), 500
 
 
 @app.route("/api/dashboard-stats")
 def get_dashboard_stats():
     training_history = None
+
     if os.path.isfile(HISTORY_PATH):
         try:
-            with open(HISTORY_PATH, "r", encoding="utf-8") as f:
-                training_history = json.load(f)
+            with open(HISTORY_PATH, "r", encoding="utf-8") as file:
+                training_history = json.load(file)
         except Exception:
-            training_history = None
+            app.logger.exception("Could not read training history.")
 
     with stats_lock:
-        return jsonify(
-            {
-                "total_predictions": dashboard_stats["total_predictions"],
-                "counts": dashboard_stats["counts"],
-                "recent_logs": dashboard_stats["recent_logs"],
-                "training_history": training_history,
-            }
-        )
+        return jsonify({
+            "total_predictions": dashboard_stats["total_predictions"],
+            "counts": dashboard_stats["counts"],
+            "recent_logs": dashboard_stats["recent_logs"],
+            "training_history": training_history
+        })
 
 
 @app.route("/api/reset-stats", methods=["POST"])
 def reset_dashboard_stats():
     with stats_lock:
         dashboard_stats["total_predictions"] = 0
-        dashboard_stats["counts"] = {label: 0 for label in EMOTION_LABELS}
+        dashboard_stats["counts"] = {
+            label: 0 for label in EMOTION_LABELS
+        }
         dashboard_stats["recent_logs"] = []
+
     return jsonify({"status": "reset"})
 
 
